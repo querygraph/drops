@@ -1,0 +1,178 @@
+namespace blean_level
+
+test "imax is 0 at 0 and distributes over the right maximum" {
+    let l = Levels {}
+    let a = l.parameter(0)?
+    let b = l.parameter(120)?
+    let c = l.parameter(63)?
+    assert l.imax(a, 0)? == 0
+    assert l.imax(a, b)? != l.imax(b, a)?
+    let ab = l.imax(a, b)?
+    let ac = l.imax(a, c)?
+    let bc = l.max(b, c)?
+    assert l.imax(a, bc)? == l.max(ab, ac)?
+    assert l.imax(a, bc)? == l.max(ac, ab)?
+    let next = l.succ(b)?
+    assert l.imax(a, next)? == l.max(a, next)?
+    assert l.positive(next)? && !l.positive(b)? && !l.positive(ab)?
+}
+
+test "a successor under imax agrees with a case split" {
+    let l = Levels {}
+    let u = l.parameter(0)?
+    let s = l.succ(u)?
+    let drop = l.imax(s, u)?
+    assert drop != s
+    assert l.max(drop, 1)? == s
+    assert l.leq(u, s)? && !l.leq(s, u)?
+}
+
+test "levels have one id exactly when they have one value everywhere" {
+    // Each parameter is 0, 1 or large, which tells any two levels apart.
+    let l = Levels {}
+    let ids: Vec<u32> = [0]
+    let values: Vec<Vec<u32>> = [Vec.filled(27, 0)]
+    for p in 0u32..3 {
+        ids.push(l.parameter(p)?)
+        let step: u64 = if p == 0 { 1 } else if p == 1 { 3 } else { 9 }
+        let row: Vec<u32> = []
+        for i in 0u64..27 { row.push(match (i / step) % 3 { 0 => 0, 1 => 1, _ => 1000 }) }
+        values.push(move row)
+    }
+    // A bijection must hold after every operation. Look up the row by
+    // its value and by its id so that the VM need not scan every earlier
+    // vector for each of the 3,168 operations. Neither map uses Levels.
+    let by_value: Map<Vec<u32>, u64> = Map.new()
+    let by_id: Map<u32, u64> = Map.new()
+    for i in 0..ids.len() {
+        assert !by_value.contains(values[i]) && !by_id.contains(ids[i])
+        by_value.insert(values[i].clone(), i)
+        by_id.insert(ids[i], i)
+    }
+    let attempts: u32 = 0
+    // From here on every level is made of two before it, in either order, and
+    // asked for more than once.
+    for j in 0u64..32 {
+        for i in 0..j + 1 {
+            for op in 0..6 {
+                let (from, to) = if op % 2 == 0 { (i, j) } else { (j, i) }
+                let (a, b) = (ids[from], ids[to])
+                let id = match op { 0 => l.succ(a)?, 1 | 2 => l.max(a, b)?, _ => l.imax(a, b)? }
+                assert id == match op { 0 => l.succ(a)?, 1 | 2 => l.max(a, b)?, _ => l.imax(a, b)? }
+                let value: Vec<u32> = []
+                for n in 0u64..27 {
+                    let (x, y) = (values[from][n], values[to][n])
+                    value.push(if op == 0 { x + 1 } else if op > 2 && y == 0 { 0 } else { std.num.max(x, y) })
+                }
+                let old = by_id.lookup(id)
+                assert old == by_value.lookup(value)
+                if old is .Some(n) {
+                    assert ids[n] == id && values[n] == value
+                } else {
+                    by_id.insert(id, ids.len())
+                    by_value.insert(value.clone(), ids.len())
+                    ids.push(id)
+                    values.push(move value)
+                }
+                attempts += 1
+            }
+        }
+    }
+    assert attempts == 3168 && by_id.len() == by_value.len() && by_id.len() == ids.len()
+}
+
+test "the two halves of a guard and the operation tags stay separate" {
+    let l = Levels.new()
+    let p = l.parameter(0)?
+    let q = l.parameter(63)?
+    let r = l.parameter(64)?
+    let s = l.parameter(127)?
+    assert p != r && p != q && q != r && q != s && r != s && p != s
+    let lo = l.max(p, q)?
+    let hi = l.max(r, s)?
+    let all = l.max(lo, hi)?
+    let both = l.imax(lo, hi)?
+    let other = l.imax(hi, lo)?
+    assert both != other && both != all && other != all
+    assert l.max(both, other)? == all && l.leq(both, all)?
+    assert !l.leq(all, both)? && !l.positive(both)?
+    let step = l.succ(s)?
+    let bigger = l.max(p, step)?
+    assert l.imax(p, step)? == bigger && l.positive(step)?
+    for i in 0u32..128 {
+        let x = l.parameter(i)?
+        assert x == l.parameter(i)? && l.valid(x)
+        assert l.max(0, x)? == x && l.imax(2, x)? != l.max(2, x)?
+        let next = l.succ(x)?
+        assert l.positive(next)? && l.max(x, next)? == next
+    }
+    assert l.imax(hi, lo)? == other && l.max(hi, lo)? == all
+    assert l.parameter(127)? == s && l.succ(s)? == step
+}
+
+test "invalid ids fail even on shortcuts and never change the next id" {
+    let l = Levels.new()
+    for bad in [SYMBOLIC, OTHER, OTHER + 1, blean_table.NONE] {
+        assert !l.valid(bad)
+        assert try { let _ = l.max(0, bad)?; false } catch { Problem.Unknown(id) => id == bad, _ => ? }
+        assert try { let _ = l.imax(bad, 0)?; false } catch { Problem.Unknown(id) => id == bad, _ => ? }
+        assert try { let _ = l.leq(bad, bad)?; false } catch { Problem.Unknown(id) => id == bad, _ => ? }
+        assert try { let _ = l.positive(bad)?; false } catch { Problem.Unknown(id) => id == bad, _ => ? }
+        assert try { let _ = l.succ(bad)?; false } catch { Problem.Unknown(id) => id == bad, _ => ? }
+    }
+    assert l.parameter(2)? == SYMBOLIC && l.valid(SYMBOLIC)
+    assert !l.valid(SYMBOLIC + 1)
+}
+
+test "at a numeral or parameter limit the set remains usable" {
+    let l = Levels.new()
+    assert l.succ(SYMBOLIC - 2)? == SYMBOLIC - 1
+    assert l.positive(SYMBOLIC - 1)? && !l.positive(0)?
+    assert try { let _ = l.succ(SYMBOLIC - 1)?; false } catch { Problem.Limit(msg) => msg == "universe successor", _ => ? }
+    assert try { let _ = l.parameter(128)?; false } catch { Problem.Limit(msg) => msg == "universe parameter", _ => ? }
+    let p = l.parameter(127)?
+    let g = l.imax(SYMBOLIC - 1, p)?
+    assert try { let _ = l.succ(g)?; false } catch { Problem.Limit(msg) => msg == "universe successor", _ => ? }
+    assert l.imax(SYMBOLIC - 1, p)? == g && l.leq(p, g)?
+    assert l.succ(0)? == 1 && l.parameter(127)? == p
+}
+
+test "a large guarded product is declined before expansion" {
+    let l = Levels.new()
+    let sides: Vec<u32> = []
+    for base in [0u32, 32] {
+        let side: u32 = 0
+        for i in 0u32..16 {
+            let x = l.parameter(base + i)?
+            let row: u32 = 0
+            for j in 0u32..16 {
+                let y = l.parameter(base + 16 + j)?
+                let g = l.imax(x, y)?
+                row = l.max(row, g)?
+            }
+            side = l.max(side, row)?
+        }
+        // 256 guarded terms plus the sixteen parameters on the right.
+        assert side >= SYMBOLIC && !l.positive(side)?
+        sides.push(side)
+    }
+    assert try { let _ = l.imax(sides[0], sides[1])?; false } catch { Problem.Limit(msg) => msg == "universe product", _ => ? }
+    assert l.imax(sides[0], 0)? == 0 && l.imax(sides[1], sides[1])? == sides[1]
+}
+
+test "canonical equality includes the imax identities of Lean 4.38" {
+    let l = Levels.new()
+    let u = l.parameter(0)?
+    let v = l.parameter(1)?
+    let w = l.parameter(2)?
+    let vu = l.max(v, u)?
+    let vw = l.max(v, w)?
+    let uv = l.imax(u, v)?
+    let uw = l.imax(u, w)?
+    assert l.imax(u, vu)? == vu
+    assert l.imax(u, vw)? == l.max(uv, uw)?
+    let at_least_one = l.max(1, u)?
+    assert l.imax(at_least_one, u)? == u
+    assert l.imax(at_least_one, v)? != u
+    assert !l.leq(vu, uv)?
+}

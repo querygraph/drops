@@ -1,0 +1,236 @@
+namespace blean_level
+
+// Adapted from BLean d176413. This package owns its tables and
+// checks all numeric identifiers before reading or caching a form.
+
+/// An unknown symbolic identifier or an exhausted construction limit.
+pub enum Problem { Unknown(u32), Limit(str) }
+
+priv fn limit(what: str) -> Problem { Problem.Limit(what.clone()) }
+
+// Universe levels in canonical form. A level is a maximum of guarded
+// atoms. An atom is a constant or a parameter plus an offset, and counts
+// only when every parameter in its guard is positive. No atom covers
+// another, atoms are sorted, and forms are interned, so two levels are
+// equal for every assignment exactly when their ids are equal.
+//
+// Why the antichain is canonical: to separate an atom from the rest, set
+// the parameters in its guard to 1 (its own parameter to a large number)
+// and all others to 0. Only an atom that covers it can reach its value.
+pub const SYMBOLIC: u32 = 1073741824
+
+@derive(Copy, Eq, Hash)
+priv struct Atom {
+    lo: u64 = 0,
+    hi: u64 = 0,
+    param: u32 = 0,
+    offset: u32 = 0,
+}
+
+/// A set of levels with shared canonical forms. Symbolic ids are local
+/// to this set. Numerals are their own ids below SYMBOLIC.
+pub struct Levels {
+    priv forms: Vec<Vec<Atom>> = [],
+    priv ids: Map<Vec<Atom>, u32> = Map.new(),
+    // What `imax` came to, by its two levels, and the other operations, which
+    // have a number on one side that is no level. See `OTHER`.
+    priv known: blean_table.Table = blean_table.Table.new(),
+}
+
+/// Start with every representable numeral and no symbolic names.
+pub fn Levels.new() -> Levels
+    ensures { l => l.valid(0) && !l.valid(SYMBOLIC) }
+{ Levels {} }
+
+/// Test membership by number. Keep symbolic ids with their original set.
+pub fn Levels.valid(l: Levels, id: u32) -> bool {
+    id < SYMBOLIC || (id - SYMBOLIC).to_u64() < l.forms.len()
+}
+
+priv fn Levels.validate(l: Levels, id: u32) fails { Problem }
+    ensures { result => l.valid(id) }
+{
+    if !l.valid(id) { fail Problem.Unknown(id) }
+}
+
+// Every level is below this. `max` marks its smaller argument with this bit,
+// `succ` has it in place of the second, and `parameter` one more than it.
+priv const OTHER: u32 = 2147483648
+
+priv fn guarded(a: Atom, by: Atom) -> bool {
+    (a.lo & by.lo) == by.lo && (a.hi & by.hi) == by.hi
+}
+
+priv fn covers(a: Atom, b: Atom) -> bool {
+    if !guarded(b, a) { return false }
+    // A parameter is at least 1 under its own guard.
+    if b.param == 0 && a.param != 0 { return b.offset == 0 || a.offset >= b.offset - 1 }
+    a.param == b.param && a.offset >= b.offset
+}
+
+// Keep the surviving atoms in order. Before reading i, keep is the
+// number saved from positions below i. Only write to an earlier position.
+priv fn compact(mut parts: [Atom], x: Atom) -> u64
+    ensures { count => count <= parts.len() }
+{
+    let keep: u64 = 0
+    for i in 0..parts.len() {
+        let a = parts[i]
+        if covers(x, a) { continue }
+        if keep < i { parts[keep] = a }
+        keep += 1
+    }
+    keep
+}
+
+priv fn add_atom(mut parts: Vec<Atom>, x: Atom) fails { Problem } {
+    if x.param == 0 && x.offset == 0 { return }
+    for p in parts { if covers(p, x) { return } }
+    let keep = compact(mut parts[..], x)
+    parts.truncate(keep)
+    if parts.len() >= 4096 { fail limit("universe width") }
+    parts.push(x)
+}
+
+priv fn atom_order(a: Atom, b: Atom) -> Ordering {
+    if a.param != b.param { return a.param.cmp(b.param) }
+    if a.offset != b.offset { return a.offset.cmp(b.offset) }
+    if a.lo != b.lo { return a.lo.cmp(b.lo) }
+    a.hi.cmp(b.hi)
+}
+
+priv fn Levels.intern(mut l: Levels, move parts: Vec<Atom>) -> u32 fails { Problem }
+    ensures { id => id < OTHER && l.valid(id) }
+{
+    if parts.is_empty() { return 0 }
+    if parts.len() == 1 {
+        let a = parts[0]
+        if a.param == 0 && a.lo == 0 && a.hi == 0 { return a.offset }
+    }
+    parts.sort_by { a, b => atom_order(a, b) }
+    if l.ids.lookup(parts) is .Some(id) { return id }
+    if l.forms.len() >= 268435456 { fail limit("symbolic universes") }
+    let id = SYMBOLIC + l.forms.len().to_u32()
+    l.forms.push(parts.clone())
+    l.ids.insert(move parts, id)
+    id
+}
+
+/// Get the parameter at zero-based index 0 through 127.
+pub fn Levels.parameter(mut l: Levels, index: u32) -> u32 fails { Problem }
+    ensures { id => id >= SYMBOLIC && id < OTHER && l.valid(id) }
+{
+    if index >= 128 { fail limit("universe parameter") }
+    let hit = l.known.get(blean_table.pair(index, OTHER + 1))
+    if hit != blean_table.NONE { return hit }
+    let bit: u64 = 1
+    let a = if index < 64 { Atom { lo: bit << index.to_u64(), param: index + 1 } }
+            else { Atom { hi: bit << (index - 64).to_u64(), param: index + 1 } }
+    let id = l.intern([a])?
+    l.known.put(blean_table.pair(index, OTHER + 1), id)
+    id
+}
+
+priv fn Levels.atoms(l: Levels, id: u32) -> Vec<Atom> fails { Problem }
+    ensures { atoms => atoms.len() <= 4096 && ((id == 0) == (atoms.len() == 0)) }
+{
+    if id == 0 { return [] }
+    if id < SYMBOLIC { return [Atom { offset: id }] }
+    let n = (id - SYMBOLIC).to_u64()
+    if n >= l.forms.len() { fail Problem.Unknown(id) }
+    l.forms[n].clone()
+}
+
+/// Add one for all assignments of the parameters.
+pub fn Levels.succ(mut l: Levels, id: u32) -> u32 fails { Problem }
+    ensures { next => next > 0 && l.valid(next) && (id >= SYMBOLIC || next - 1 == id) }
+{
+    if id < SYMBOLIC {
+        if id + 1 >= SYMBOLIC { fail limit("universe successor") }
+        return id + 1
+    }
+    l.validate(id)?
+    let hit = l.known.get(blean_table.pair(id, OTHER))
+    if hit != blean_table.NONE { return hit }
+    let parts = l.atoms(id)?
+    for x in mut parts {
+        let offset = x.offset
+        if offset >= SYMBOLIC - 1 { fail limit("universe successor") }
+        x.offset = offset + 1
+    }
+    // If every atom vanishes the successor is still 1.
+    add_atom(mut parts, Atom { offset: 1 })?
+    let next = l.intern(move parts)?
+    l.known.put(blean_table.pair(id, OTHER), next)
+    next
+}
+
+/// Form the pointwise maximum.
+pub fn Levels.max(mut l: Levels, a: u32, b: u32) -> u32 fails { Problem }
+    ensures { id => l.valid(id) && (a != 0 || id == b) && (b != 0 || id == a) &&
+                    (a != b || id == a) &&
+                    (a >= SYMBOLIC || b >= SYMBOLIC || id == (if a < b { b } else { a })) }
+{
+    l.validate(a)?
+    l.validate(b)?
+    if a == 0 || a == b { return b }
+    if b == 0 { return a }
+    if a < SYMBOLIC && b < SYMBOLIC { return if a < b { b } else { a } }
+    let key = if a < b { blean_table.pair(OTHER | a, b) } else { blean_table.pair(OTHER | b, a) }
+    let hit = l.known.get(key)
+    if hit != blean_table.NONE { return hit }
+    let parts = l.atoms(b)?
+    for x in l.atoms(a)? { add_atom(mut parts, x)? }
+    let id = l.intern(move parts)?
+    l.known.put(key, id)
+    id
+}
+
+/// Return zero wherever b is zero. Else return the maximum of a and b.
+pub fn Levels.imax(mut l: Levels, a: u32, b: u32) -> u32 fails { Problem }
+    ensures { id => l.valid(id) && ((id == 0) == (b == 0)) &&
+                    (a != 0 || id == b) && (a != b || id == b) }
+{
+    l.validate(a)?
+    l.validate(b)?
+    if a == 0 || a == b || b == 0 { return b }
+    if b < SYMBOLIC { return l.max(a, b)? }
+    let hit = l.known.get(blean_table.pair(a, b))
+    if hit != blean_table.NONE { return hit }
+    // The left side always counts if the right one is never 0.
+    if l.positive(b)? {
+        let id = l.max(a, b)?
+        l.known.put(blean_table.pair(a, b), id)
+        return id
+    }
+    let left = l.atoms(a)?
+    let right = l.atoms(b)?
+    if right.len() != 0 && left.len() > 65536 / right.len() { fail limit("universe product") }
+    let parts = right.clone()
+    // The left side counts where some atom of the right side is positive.
+    for x in left {
+        for y in right {
+            add_atom(mut parts, Atom { lo: x.lo | y.lo, hi: x.hi | y.hi, ..x })?
+        }
+    }
+    let id = l.intern(move parts)?
+    l.known.put(blean_table.pair(a, b), id)
+    id
+}
+
+/// Is a at most b for every assignment?
+pub fn Levels.leq(mut l: Levels, a: u32, b: u32) -> bool fails { Problem }
+    ensures { ok => (a != b || ok) && (a >= SYMBOLIC || b >= SYMBOLIC || ok == (a <= b)) }
+{
+    l.max(a, b)? == b
+}
+
+/// Is the level positive for every assignment of the parameters?
+pub fn Levels.positive(l: Levels, id: u32) -> bool fails { Problem }
+    ensures { pos => id >= SYMBOLIC || pos == (id > 0) }
+{
+    if id < SYMBOLIC { return id > 0 }
+    let n = (id - SYMBOLIC).to_u64()
+    if n >= l.forms.len() { fail Problem.Unknown(id) }
+    l.forms[n].any { x => x.lo == 0 && x.hi == 0 }
+}

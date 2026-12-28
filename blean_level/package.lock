@@ -1,0 +1,12 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "blean_table"
+      url: "https://den.blood.fast/blean_table.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "525e3ebddf50af215d7c000754fdcd1b84301f27"
+      hash: "blake3:f619df622cd4dfec67889733de359a04ebb78d3100402acf718d59a1cdfde99e"
+    }
+  ]
+}
