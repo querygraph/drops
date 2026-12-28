@@ -1,0 +1,213 @@
+namespace blean_table
+
+// Extracted from BLean 89afd73. The public constructors and contracts
+// are new. Bucket positions use the native vector index type.
+
+/// A missing key. Store any smaller u32, including zero.
+pub const NONE: u32 = 4294967295
+
+priv const MULT: u64 = 11400714819323198485
+
+/// Store two full 32-bit coordinates in one key. Their order matters.
+@inline
+pub fn pair(a: u32, b: u32) -> u64
+    ensures { key => (key >> 32) == a.to_u64() && (key & 0xffff_ffff) == b.to_u64() }
+{
+    (a.to_u64() << 32) | b.to_u64()
+}
+
+@derive(Copy)
+priv struct Cell { key: u64 = 0, val: u32 = 0 }
+
+/// Map keys to identifiers. A zero in the value slot denotes an empty cell.
+pub struct Table {
+    priv cells: Vec<Cell> = Vec.filled(1024, Cell {}),
+    priv used: Vec<u64> = [],
+}
+
+/// An empty table with room for the first 512 keys before growth.
+pub fn Table.new() -> Table
+    ensures { t => t.len() == 0 && t.room() == 1024 }
+{ Table {} }
+
+/// Count distinct keys, so replacing an identifier leaves this unchanged.
+pub fn Table.len(t: Table) -> u64 { t.used.len() }
+
+/// The number of slots. Growth starts above half occupancy.
+pub fn Table.room(t: Table) -> u64
+    ensures { n => n >= 1024 && (n & (n - 1)) == 0 }
+{ t.cells.len() }
+
+/// Forget every key. Release large slot arrays and otherwise visit only occupied slots.
+pub fn Table.clear(mut t: Table)
+    ensures { result => t.len() == 0 }
+{
+    if t.cells.len() > 65536 { t.cells = Vec.filled(1024, Cell {}) }
+    else { for i in t.used { t.cells[i].val = 0 } }
+    t.used.clear()
+}
+
+@inline
+priv fn hash_key(key: u64) -> u64 {
+    let y = key.wrapping_mul(MULT)
+    (y ^ (y >> 31)) >> 5
+}
+
+// The caller uses the index for a write and the stored code for a read.
+// Zero means an empty slot in either table.
+@derive(Copy)
+priv struct Slot { index: u64, code: u32 }
+
+// All calls start with a power of two and at least one free slot.
+priv fn probe(cells: Vec<Cell>, key: u64) -> Slot
+    requires cells.len() > 0
+    ensures { s => s.index < cells.len() && cells[s.index].val == s.code &&
+                   (s.code == 0 || cells[s.index].key == key) }
+{
+    let mask = cells.len() - 1
+    let first = hash_key(key) & mask
+    for i in first..cells.len() {
+        let c = cells[i]
+        if c.val == 0 || c.key == key { return Slot { index: i, code: c.val } }
+    }
+    for i in 0..first {
+        let c = cells[i]
+        if c.val == 0 || c.key == key { return Slot { index: i, code: c.val } }
+    }
+    // A full table would violate the postcondition.
+    Slot { index: first, code: 0 }
+}
+
+/// Read the last value stored for key or NONE when it is absent.
+pub fn Table.get(t: Table, key: u64) -> u32 {
+    let code = probe(t.cells, key).code
+    if code == 0 { NONE } else { code - 1 }
+}
+
+/// Insert or replace one key. The stored value includes one extra unit.
+pub fn Table.put(mut t: Table, key: u64, value: u32)
+    requires value < NONE
+    ensures { result => t.len() > 0 && t.len() <= t.room() / 2 && t.get(key) == value }
+{
+    let slot = probe(t.cells, key)
+    let i = slot.index
+    t.cells[i] = Cell { key, val: value + 1 }
+    if slot.code != 0 { return }
+    t.used.push(i)
+    if t.used.len() > t.cells.len() / 2 { grow_table(mut t) }
+}
+
+@cold
+priv fn grow_table(mut t: Table) {
+    let size = t.cells.len() * 4
+    let cells: Vec<Cell> = Vec.filled(size, Cell {})
+    t.used.clear()
+    // Walking the old slots in order preserves locality in four stretches.
+    for c in t.cells {
+        if c.val == 0 { continue }
+        let i = probe(cells, c.key).index
+        cells[i] = c
+        t.used.push(i)
+    }
+    t.cells = move cells
+}
+
+/// Assign consecutive identifiers, starting at zero for the empty list.
+/// One vector holds the elements and a second holds each exclusive end.
+pub struct Lists {
+    priv cells: Vec<u32> = [],
+    priv ends: Vec<u64> = [0],
+    priv slots: Vec<u32> = [],
+}
+
+/// A collection containing just the empty list.
+pub fn Lists.new() -> Lists
+    ensures { l => l.len() == 1 && l.at(0).len() == 0 }
+{ Lists {} }
+
+/// Include the empty list even before the first insertion.
+pub fn Lists.len(l: Lists) -> u64
+    ensures { n => n > 0 }
+{ l.ends.len() }
+
+/// Borrow the list with this identifier.
+pub fn Lists.at(l: Lists, id: u32) -> [u32]
+    requires id.to_u64() < l.ends.len()
+{
+    let i = id.to_u64()
+    let start: u64 = if i == 0 { 0 } else { l.ends[i - 1] }
+    l.cells[start..l.ends[i]]
+}
+
+/// Get or allocate an identifier. Check all elements even on a hash hit.
+pub fn Lists.number(mut l: Lists, items: [u32]) -> u32
+    requires l.len() < NONE.to_u64()
+    ensures { id => id.to_u64() < l.len() && equal_lists(l.at(id), items) }
+{
+    if items.len() == 0 { return 0 }
+    if l.len() > l.slots.len() / 2 { more_lists(mut l) }
+    let slot = l.locate(items)
+    if slot.code != 0 { return slot.code }
+    let id = l.len().to_u32()
+    l.slots[slot.index] = id
+    for x in items { l.cells.push(x) }
+    l.ends.push(l.cells.len())
+    id
+}
+
+@inline
+priv fn equal_lists(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+// The empty list never needs a slot. An equal list can share a hash
+// with another one, so always confirm the candidate before returning.
+priv fn Lists.locate(l: Lists, items: [u32]) -> Slot
+    requires l.slots.len() > 0
+    ensures { s => s.index < l.slots.len() && l.slots[s.index] == s.code &&
+                   (s.code == 0 || equal_lists(l.at(s.code), items)) }
+{
+    let mask = l.slots.len() - 1
+    let first = (hash_cells(items) >> 7) & mask
+    for i in first..l.slots.len() {
+        let id = l.slots[i]
+        if id == 0 || equal_lists(l.at(id), items) { return Slot { index: i, code: id } }
+    }
+    for i in 0..first {
+        let id = l.slots[i]
+        if id == 0 || equal_lists(l.at(id), items) { return Slot { index: i, code: id } }
+    }
+    Slot { index: first, code: 0 }
+}
+
+@cold
+priv fn more_lists(mut l: Lists) {
+    l.slots = Vec.filled(std.num.max(l.slots.len() * 2, 1024), 0)
+    for id in 1..l.len() {
+        let i = l.locate(l.at(id.to_u32())).index
+        l.slots[i] = id.to_u32()
+    }
+}
+
+// Fold the list in reverse, the order used when evaluating arguments.
+// Every probe still compares the length and all live cells.
+priv fn hash_cells(cells: [u32]) -> u64 {
+    let i = cells.len()
+    let h = start_hash(i)
+    while i != 0 {
+        i = i.wrapping_sub(1)
+        h = fold_cell(h, cells[i])
+    }
+    end_hash(h)
+}
+
+@inline(always)
+priv fn start_hash(n: u64) -> u32 { n.to_u32() ^ 0xc5c5_c5c5 }
+
+@inline(always)
+priv fn fold_cell(h: u32, x: u32) -> u32 { (h ^ x).wrapping_mul(0x9e37_79b1) }
+
+@inline(always)
+priv fn end_hash(h: u32) -> u64 { h.to_u64().wrapping_mul(0x9e37_79b9_7f4a_7c15) }

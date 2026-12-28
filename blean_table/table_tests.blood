@@ -1,0 +1,115 @@
+namespace blean_table
+
+// Astra. Every key is distinct. Cluster the first run at the very end,
+// overwrite some values, and check the index of occupied cells on clear.
+test "table values survive a wrapped cluster, growth and reuse" {
+    let t = Table {}
+    let group: Vec<u64> = []
+    for i in 1u64..500000 {
+        if (hash_key(i) & 1023) == 1023 {
+            group.push(i)
+            if group.len() == 96 { break }
+        }
+    }
+    assert group.len() == 96
+    for amount in [512u64, 513, 2049, 8193, 32768, 32769, 1] {
+        let key: Vec<u64> = []
+        for i in 0..amount {
+            let x = if i < group.len() { group[i] } else { 0xffff_ffff_ffff_ffff - i }
+            assert t.get(x) == NONE
+            key.push(x)
+            t.put(x, i.to_u32())
+            if i % 3 == 0 { t.put(x, 0xffff_fffe - i.to_u32()) }
+        }
+        assert t.used.len() == amount
+        assert t.get(0) == NONE
+        for i in 0..amount {
+            let want = if i % 3 == 0 { 0xffff_fffe - i.to_u32() } else { i.to_u32() }
+            assert t.get(key[i]) == want
+        }
+        t.clear()
+        assert t.used.is_empty()
+        for x in key { assert t.get(x) == NONE }
+        t.put(0, 0)
+        assert t.get(0) == 0 && t.used.len() == 1
+        t.clear()
+        assert t.get(0) == NONE
+    }
+}
+
+// All 96 pairs have exactly the same hash. Their first entries undo
+// the result of folding the second one, including after the table grows.
+test "equal hashes do not identify lists across growth" {
+    let l = Lists {}
+    assert l.len() == 1 && l.number([]) == 0 && l.at(0).len() == 0
+    let common = hash_cells([fold_cell(start_hash(2), 0), 0])
+    for i in 0u32..96 {
+        let x = fold_cell(start_hash(2), i)
+        assert hash_cells([x, i]) == common
+        assert l.number([x, i]) == i + 1
+    }
+    for i in 0u32..4097 {
+        assert l.number([i, 0, NONE]) == i + 97
+        if i % 31 == 0 { assert l.number([]) == 0 }
+    }
+    for i in 0u32..96 {
+        let j = 95 - i
+        let x = fold_cell(start_hash(2), j)
+        let id = l.number([x, j])
+        assert id == j + 1 && l.at(id).len() == 2
+        assert l.at(id)[0] == x && l.at(id)[1] == j
+    }
+    for i in 0u32..4097 {
+        let id = l.number([i, 0, NONE])
+        assert id == i + 97 && l.at(id).len() == 3
+        assert l.at(id)[0] == i && l.at(id)[1] == 0 && l.at(id)[2] == NONE
+    }
+    assert l.len() == 4194
+}
+
+// Same operations as a direct-address table over a small dense key space.
+test "packed keys and replacement agree with a dense table across resets" {
+    let m = Table.new()
+    let model: Vec<u32> = Vec.filled(257, NONE)
+    let count: u64 = 0
+    let seed: u32 = 0x9e37_79b9
+    assert pair(NONE, NONE) == 0xffff_ffff_ffff_ffff
+    assert pair(0, NONE) != pair(NONE, 0)
+    for j in 0u32..3000 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        let i = seed % 257
+        let key = pair(i, NONE - i)
+        assert m.get(key) == model[i.to_u64()]
+        assert m.get(pair(NONE - i, i)) == NONE
+        if j % 701 == 700 {
+            m.clear()
+            model = Vec.filled(257, NONE)
+            count = 0
+        } else {
+            if model[i.to_u64()] == NONE { count += 1 }
+            let value = if j % 5 == 0 { 0 } else { (NONE - 1) - j }
+            model[i.to_u64()] = value
+            m.put(key, value)
+        }
+        assert m.len() == count
+        if j % 79 == 0 {
+            for n in 0u32..257 { assert m.get(pair(n, NONE - n)) == model[n.to_u64()] }
+        }
+    }
+}
+
+test "prefixes have separate ids and each list arena owns its cells" {
+    let a = Lists.new()
+    let b = Lists.new()
+    let xs: Vec<u32> = [NONE, 0, 1]
+    assert a.number(xs[..]) == 1
+    assert a.number(xs[0..2]) == 2
+    assert a.number(xs[0..1]) == 3
+    assert b.number(xs[0..1]) == 1
+    xs[0] = 7
+    assert a.number(xs[..]) == 4
+    assert a.at(1)[0] == NONE && a.at(1).len() == 3
+    assert b.at(1)[0] == NONE && b.at(1).len() == 1
+    assert a.number([NONE, 0, 1]) == 1 && b.number([NONE, 0, 1]) == 2
+    assert a.len() == 5 && b.len() == 3
+}

@@ -1,0 +1,110 @@
+namespace blean_nat
+
+priv fn n(x: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(x) }
+
+test "literal operations agree with Lean at the edges" {
+    assert compute(.Sub, n(3), n(5))? == Value.Natural(n(0))
+    assert compute(.Div, n(7), n(0))? == Value.Natural(n(0))
+    assert compute(.Mod, n(7), n(0))? == Value.Natural(n(7))
+    assert compute(.Gcd, n(12), n(18))? == Value.Natural(n(6))
+    let huge = std.bigint.BigInt.one().shl(64)
+    assert compute(.ShiftRight, n(42), huge)? == Value.Natural(n(0))
+    assert compute(.ShiftLeft, n(0), huge)? == Value.Natural(n(0))
+    assert compute(.Pow, n(1), huge)? == Value.Natural(n(1))
+    assert power(n(2), huge) is .None
+    // Lean 4.37 and 4.38 compute the first of each pair and refuse the second.
+    let wide = std.bigint.BigInt.one().shl(65)
+    assert !refuses(.Pow, n(2), n(16777216)) && refuses(.Pow, n(2), n(16777217))
+    assert !refuses(.Pow, wide, n(8388608)) && refuses(.Pow, wide, n(8388609))
+    assert !refuses(.Pow, n(1), n(4294967295)) && refuses(.Pow, n(1), n(4294967296)) && refuses(.Pow, n(0), huge)
+    assert !refuses(.ShiftLeft, n(1), n(1073741759)) && refuses(.ShiftLeft, n(1), n(1073741760))
+    assert !refuses(.ShiftLeft, n(0), huge) && refuses(.ShiftLeft, n(1), huge) && !refuses(.Mul, huge, huge)
+    assert exceeds(.Pow, n(2), huge) && exceeds(.Pow, n(3), n(MAX_BITS)) && exceeds(.ShiftLeft, n(1), huge)
+    assert !exceeds(.Pow, n(1), huge) && !exceeds(.Pow, n(0), huge) && !exceeds(.ShiftLeft, n(0), huge)
+    assert !exceeds(.Pow, n(2), n(MAX_BITS - 1)) && exceeds(.Pow, n(2), n(MAX_BITS))
+    assert !exceeds(.ShiftLeft, n(3), n(MAX_BITS - 2)) && exceeds(.ShiftLeft, n(3), n(MAX_BITS - 1))
+}
+
+test "all fourteen operations agree with small unsigned arithmetic" {
+    for i in 0u64..12 {
+        for j in 0u64..12 {
+            let a = n(i)
+            let b = n(j)
+            let d: u64 = 0
+            for k in 1u64..12 {
+                if i % k == 0 && j % k == 0 { d = k }
+            }
+            if i == 0 && j == 0 { d = 0 }
+            let p: u64 = 1
+            for _ in 0..j { p *= i }
+            assert eval(.Add, a, b, 1)? == .Natural(n(i + j))
+            assert eval(.Sub, a, b, 1)? == .Natural(n(if i < j { 0 } else { i - j }))
+            assert eval(.Mul, a, b, 1)? == .Natural(n(i * j))
+            assert eval(.Pow, a, b, 100)? == .Natural(n(p))
+            assert eval(.Eq, a, b, 1)? == .Truth(i == j)
+            assert eval(.Le, a, b, 1)? == .Truth(i <= j)
+            assert eval(.Div, a, b, 1)? == .Natural(n(if j == 0 { 0 } else { i / j }))
+            assert eval(.Mod, a, b, 1)? == .Natural(n(if j == 0 { i } else { i % j }))
+            assert eval(.Gcd, a, b, 100)? == .Natural(n(d))
+            assert eval(.And, a, b, 1)? == .Natural(n(i & j))
+            assert eval(.Or, a, b, 1)? == .Natural(n(i | j))
+            assert eval(.Xor, a, b, 1)? == .Natural(n(i ^ j))
+            assert eval(.ShiftLeft, a, b, 100)? == .Natural(n(i << j))
+            assert eval(.ShiftRight, a, b, 1)? == .Natural(n(i >> j))
+        }
+    }
+}
+
+test "both sides of the small operand limit and a number over two words" {
+    let p = n(2147483647)
+    let q = n(2147483648)
+    assert eval(.Mul, p, p, 1)? == .Natural(n(4611686014132420609))
+    assert eval(.Add, p, p, 1)? == .Natural(n(4294967294))
+    assert eval(.ShiftRight, p, n(64), 1)? == .Natural(n(0))
+    assert cost(.Mul, p, q)? == 2
+    assert eval(.Mul, q, q, 2)? == .Natural(n(4611686018427387904))
+    let huge = n(1).shl(129)
+    let odd = huge.add(n(1))
+    assert eval(.Pow, n(2), n(129), 10)? == .Natural(huge.clone())
+    assert eval(.ShiftLeft, n(1), n(129), 4)? == .Natural(huge.clone())
+    assert eval(.ShiftRight, odd, huge, 4)? == .Natural(n(0))
+    assert eval(.Sub, huge, odd, 4)? == .Natural(n(0))
+    assert eval(.Mod, odd, huge, 100)? == .Natural(n(1))
+    assert eval(.Div, odd, huge, 100)? == .Natural(n(1))
+    assert eval(.Div, huge, n(0), 100)? == .Natural(n(0))
+    assert eval(.Mod, huge, n(0), 100)? == .Natural(huge.clone())
+    assert eval(.Gcd, huge, odd, 100)? == .Natural(n(1))
+    assert eval(.And, huge, odd, 100)? == .Natural(huge.clone())
+    assert eval(.Or, huge, n(1), 100)? == .Natural(odd.clone())
+    assert eval(.Xor, huge, odd, 100)? == .Natural(n(1))
+    assert eval(.Eq, huge, odd, 1)? == .Truth(false)
+    assert eval(.Le, huge, odd, 1)? == .Truth(true)
+}
+
+test "a shortage of work never looks like zero or false" {
+    let a = n(1).shl(64)
+    let b = a.add(n(2))
+    for op in [Op.Add, .Sub, .Mul, .Eq, .Le, .Div, .Mod, .Gcd, .And, .Or, .Xor, .ShiftRight] {
+        let need = cost(op, a, b)?
+        assert need > 0
+        assert try { let _ = eval(op, a, b, need - 1)?; false } catch { Problem.Work(amount) => amount == need, _ => ? }
+        let _ = eval(op, a, b, need)?
+    }
+    assert cost(.ShiftLeft, n(1), n(129))? == 4
+    assert cost(.Pow, n(2), n(129))? == 6
+    assert cost(.Gcd, a, b)? == 3
+}
+
+test "the sign, Lean estimate and BLean bit limit are distinct" {
+    let neg = std.bigint.BigInt.from_i64(-1)
+    assert try { let _ = eval(.Add, neg, n(1), 10)?; false } catch { Problem.Negative => true, _ => ? }
+    assert try { let _ = eval(.Le, n(0), neg, 10)?; false } catch { Problem.Negative => true, _ => ? }
+    assert try { let _ = eval(.Pow, n(2), n(16777217), 10)?; false } catch { Problem.Refused => true, _ => ? }
+    let huge = n(1).shl(64)
+    assert try { let _ = eval(.Pow, n(1), huge, 10)?; false } catch { Problem.Refused => true, _ => ? }
+    assert try { let _ = eval(.ShiftLeft, n(1), huge, 10)?; false } catch { Problem.Refused => true, _ => ? }
+    assert eval(.ShiftLeft, n(0), huge, 3000000)? == .Natural(n(0))
+    // These are rejected before any large allocation.
+    assert try { let _ = eval(.ShiftLeft, n(1), n(MAX_BITS), 3000000)?; false } catch { Problem.LiteralSize => true, _ => ? }
+    assert try { let _ = eval(.Pow, n(512), n(16000000), 20000000000)?; false } catch { Problem.LiteralSize => true, _ => ? }
+}

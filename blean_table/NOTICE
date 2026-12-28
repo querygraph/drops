@@ -1,0 +1,22 @@
+blean_table
+Adapted from BLean, revision 89afd73571b4ddec41bab787e4f269b0eafa0ad9.
+Source files include kernel/term.blood, kernel/lists.blood, kernel/value.blood and constants from kernel/store.blood.
+Changes include a standalone package, an explicit public interface, contracts,
+boundary checks and tests. No Lean exports or Arena data are bundled.
+
+The following is the original BLean notice. Paths in it refer to BLean.
+
+BLean
+
+This project includes software adapted from Lean 4
+https://github.com/leanprover/lean4
+Copyright (c) Microsoft Corporation and the Lean FRO contributors
+Apache License, Version 2.0
+
+The reference kernel in kernel/ follows Lean's C++ kernel rule by rule.
+tests/train/init-start.ndjson.xz is the start of an export of Lean's Init.
+tests/data/init37.ndjson and tests/data/init38.ndjson contain selected
+declarations from Lean 4.37.0 and 4.38.0-rc1 Init, respectively.
+
+The exports in tests/arena are from the Lean Kernel Arena
+https://github.com/leanprover/lean-kernel-arena (Apache License, Version 2.0).

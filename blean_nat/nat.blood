@@ -1,0 +1,191 @@
+namespace blean_nat
+
+// Adapted from BLean d176413, kernel/natural.blood. This library has
+// typed operations and explicit failures instead of a Checker's state.
+
+/// Lean's binary operations on natural literals.
+@derive(Copy, Eq)
+pub enum Op { Add, Sub, Mul, Pow, Eq, Le, Div, Mod, Gcd, And, Or, Xor, ShiftLeft, ShiftRight }
+
+/// Comparisons return a truth value. The other twelve operations return a natural.
+@derive(Eq)
+pub enum Value { Natural(std.bigint.BigInt), Truth(bool) }
+
+/// Negative input, a refusal by Lean's size estimate, BLean's bit limit,
+/// or too little work left. The last carries the amount required.
+@derive(Copy, Eq)
+pub enum Problem { Negative, Refused, LiteralSize, Work(u64) }
+
+/// Largest input or result the evaluator will retain, in bits.
+pub const MAX_BITS: u64 = 134217728
+
+// Lean's size estimate for powers and shifts is in BYTES.
+priv const LARGEST: u64 = 134217728
+
+/// Estimate the work for a single operation before computing it. This
+/// accounts for one step and BLean's extra charge for large arithmetic.
+/// The result itself can still exceed the bit limit.
+pub fn cost(op: Op, a: std.bigint.BigInt, b: std.bigint.BigInt) -> u64 fails { Problem }
+    ensures { amount => amount > 0 }
+{
+    if a.is_neg() || b.is_neg() { fail Problem.Negative }
+    let (x, y) = (a.bit_len(), b.bit_len())
+    if x > MAX_BITS || y > MAX_BITS { fail Problem.LiteralSize }
+    if op is .Eq | .Le { return 1 }
+    if x < 32 && y < 32 && !(op is .Pow | .Gcd | .ShiftLeft) { return 1 }
+    if refuses(op, a, b) { fail Problem.Refused }
+    let e = std.num.min(small(b) ?? MAX_BITS, MAX_BITS)
+    effort(op, x, y, e)
+}
+
+/// Evaluate if the required work fits the caller's budget. Limit failures
+/// are distinct from a numeric zero and from a false comparison.
+pub fn eval(op: Op, a: std.bigint.BigInt, b: std.bigint.BigInt, budget: u64) -> Value fails { Problem }
+    ensures { r => valid_result(op, a, b, r) }
+{
+    let needed = cost(op, a, b)?
+    if needed > budget { fail Problem.Work(needed) }
+    if a.bit_len() < 32 && b.bit_len() < 32 {
+        if small_operation(op, a.to_u64_wrapping(), b.to_u64_wrapping()) is .Some(n) {
+            return .Natural(std.bigint.BigInt.from_u64(n))
+        }
+    }
+    if (op is .Pow | .ShiftLeft) && exceeds(op, a, b) { fail Problem.LiteralSize }
+    compute(op, a, b)?
+}
+
+priv fn valid_result(op: Op, a: std.bigint.BigInt, b: std.bigint.BigInt, r: Value) -> bool {
+    match r {
+        .Truth(_) => op is .Eq | .Le,
+        .Natural(n) => !(op is .Eq | .Le) && !n.is_neg() && n.bit_len() <= MAX_BITS &&
+                      (op != .Sub || a.bit_len() >= b.bit_len() || n.is_zero()) &&
+                      (op != .Div || !b.is_zero() || n.is_zero()) &&
+                      (op != .Mod || n.bit_len() <= a.bit_len()) &&
+                      (op != .Mod || b.is_zero() || n.bit_len() <= b.bit_len()),
+    }
+}
+
+priv fn gcd(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    let x = a.clone()
+    let y = b.clone()
+    while !y.is_zero() {
+        let r = x.rem(y) ?? std.bigint.BigInt.zero()
+        x = move y
+        y = move r
+    }
+    x
+}
+
+priv fn small(x: std.bigint.BigInt) -> Option<u64> {
+    if x.bit_len() <= 64 { .Some(x.to_u64_wrapping()) } else { .None }
+}
+
+// For t bits with t >= 2, a^e takes at least (t-1)*e + 1 bits.
+// Divide before comparing so even an enormous exponent is safe.
+priv fn power(a: std.bigint.BigInt, b: std.bigint.BigInt) -> Option<std.bigint.BigInt> {
+    if b.is_zero() { return .Some(std.bigint.BigInt.one()) }
+    let bits = a.bit_len()
+    if bits <= 1 { return .Some(a.clone()) }
+    let .Some(e) = small(b) else { return .None }
+    if e > (MAX_BITS - 1) / (bits - 1) { return .None }
+    if bits == 2 && small(a) == .Some(2) { return .Some(std.bigint.BigInt.one().shl(e)) }
+    .Some(a.pow(e.to_u32()))
+}
+
+// A number occupies whole words, at least one.
+priv fn bytes_of(x: std.bigint.BigInt) -> u64
+    ensures { size => size >= 8 && size % 8 == 0 }
+{
+    let bits = x.bit_len()
+    if bits == 0 { 8 } else { 8 * ((bits - 1) / 64 + 1) }
+}
+
+priv fn refuses(op: Op, a: std.bigint.BigInt, b: std.bigint.BigInt) -> bool {
+    if op != .Pow && (op != .ShiftLeft || a.is_zero()) { return false }
+    let .Some(n) = small(b) else { return true }
+    if n > 4294967295 { return true }
+    if op == .ShiftLeft { return n / 8 >= LARGEST || bytes_of(a) > LARGEST - 1 - n / 8 }
+    a.bit_len() > 1 && n != 0 && bytes_of(a) > LARGEST / n
+}
+
+// Pass lengths and a capped exponent, making all size assumptions local.
+priv fn effort(op: Op, bits: u64, other: u64, e: u64) -> u64
+    requires bits <= MAX_BITS && other <= MAX_BITS && e <= MAX_BITS
+{
+    let x = bits / 64 + 1
+    let y = other / 64 + 1
+    let charge = match op {
+        .Mul => std.num.min(x, y) * (std.num.max(x, y) / 16 + 1),
+        .Pow | .ShiftLeft => {
+            let size = if op == .ShiftLeft { x + e / 64 } else { std.num.min(bits * e, MAX_BITS) / 64 + 1 }
+            if op == .ShiftLeft || bits <= 2 { size } else { size * (size / 256 + 1) }
+        },
+        .Div | .Mod => if x < y { x } else { y * ((x - y) / 16 + 1) + x },
+        .Gcd => std.num.min(x, y) * (std.num.max(x, y) / 4 + 1),
+        _ => std.num.max(x, y),
+    }
+    1 + charge
+}
+
+priv fn compute(op: Op, a: std.bigint.BigInt, b: std.bigint.BigInt) -> Value fails { Problem } {
+    let n = match op {
+        .Add => a.add(b),
+        .Sub => if a < b { std.bigint.BigInt.zero() } else { a.sub(b) },
+        .Mul => a.mul(b),
+        .Pow => {
+            let .Some(r) = power(a, b) else { fail Problem.LiteralSize }
+            r
+        },
+        .Div => if b.is_zero() { std.bigint.BigInt.zero() } else { a.div(b) ?? std.bigint.BigInt.zero() },
+        .Mod => if b.is_zero() { a.clone() } else { a.rem(b) ?? std.bigint.BigInt.zero() },
+        .Gcd => gcd(a, b),
+        .And => a.bit_and(b),
+        .Or => a.bit_or(b),
+        .Xor => a.bit_xor(b),
+        .ShiftLeft => {
+            if a.is_zero() { return .Natural(a.clone()) }
+            let .Some(n) = small(b) else { fail Problem.LiteralSize }
+            if n > MAX_BITS || a.bit_len() > MAX_BITS - n { fail Problem.LiteralSize }
+            a.shl(n)
+        },
+        .ShiftRight => {
+            let .Some(n) = small(b) else { return .Natural(std.bigint.BigInt.zero()) }
+            if n >= a.bit_len() { std.bigint.BigInt.zero() } else { a.shr(n) }
+        },
+        .Eq => { return .Truth(a == b) },
+        .Le => { return .Truth(a <= b) },
+    }
+    if n.bit_len() > MAX_BITS { fail Problem.LiteralSize }
+    .Natural(move n)
+}
+
+// A sufficient lower bound. A false answer still needs a final size check.
+priv fn exceeds(op: Op, a: std.bigint.BigInt, b: std.bigint.BigInt) -> bool
+    requires op is .Pow | .ShiftLeft
+{
+    let bits = a.bit_len()
+    if bits == 0 || (op == .Pow && bits == 1) { return false }
+    let .Some(e) = small(b) else { return true }
+    if e >= MAX_BITS { return true }
+    if op == .Pow { bits > 1 && e > (MAX_BITS - 1) / (bits - 1) }
+    else { bits > MAX_BITS - e }
+}
+
+// Results of these operations on small operands always fit in 64 bits.
+priv fn small_operation(op: Op, p: u64, q: u64) -> Option<u64>
+    requires p < 2147483648 && q < 2147483648
+    ensures { r => match r { .None => true, .Some(n) => n < 4611686018427387904 } }
+{
+    match op {
+        .Add => .Some(p + q),
+        .Sub => .Some(if p < q { 0 } else { p - q }),
+        .Mul => .Some(p * q),
+        .Div => .Some(if q == 0 { 0 } else { p / q }),
+        .Mod => .Some(if q == 0 { p } else { p % q }),
+        .And => .Some(p & q),
+        .Or => .Some(p | q),
+        .Xor => .Some(p ^ q),
+        .ShiftRight => .Some(if q > 63 { 0 } else { p >> q }),
+        _ => .None,
+    }
+}
