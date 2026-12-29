@@ -1,7 +1,7 @@
 /// Evaluate natural number literals with Lean division, subtraction and size limits.
 Package {
     name: "blean_nat"
-    version: "0.1.0"
-    toolchain: "0.0.25"
+    version: "0.1.1"
+    toolchain: "0.0.26"
     caps: []
 }

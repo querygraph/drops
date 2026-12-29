@@ -1,6 +1,6 @@
 # blean_level checks by function
 
-Blood 0.0.25 proves **45 of 45 safety checks** in advance. 0 remain at runtime. The profile covers all 17 declared library functions. The counts exclude tests and dependencies.
+Blood 0.0.26 proves **45 of 45 safety checks** in advance. 0 remain at runtime. The profile covers all 17 declared library functions. The counts exclude tests and dependencies.
 
 These are bounds and arithmetic checks. They give no general proof that a result is mathematically correct. A dash means Blood found no such check in that function. Each contract below runs on entry or successful return. Preconditions can also supply facts to the compiler.
 

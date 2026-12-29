@@ -1,8 +1,8 @@
 /// Compare Lean universe levels with parameters, successors, max and imax.
 Package {
     name: "blean_level"
-    version: "0.1.0"
-    toolchain: "0.0.25"
+    version: "0.1.1"
+    toolchain: "0.0.26"
     caps: []
     deps: [Dep { name: "blean_table", source: .Git { url: "https://den.blood.fast/blean_table.git", tag: "v0.1.0", hash: "blake3:f619df622cd4dfec67889733de359a04ebb78d3100402acf718d59a1cdfde99e" }, caps: [] }]
 }

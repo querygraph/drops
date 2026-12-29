@@ -33,7 +33,7 @@ pub fn main() fails { blean_nat.Problem } {
 
 ## Check this package
 
-Use Blood 0.0.25. The package requests no host capabilities. Run these commands from the package directory.
+Use Blood 0.0.26. The package requests no host capabilities. Run these commands from the package directory.
 
 ```sh
 blood check .
